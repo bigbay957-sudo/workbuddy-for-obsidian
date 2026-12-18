@@ -1,10 +1,10 @@
 {
   "id": "workbuddy-ai",
   "name": "WorkBuddy AI",
-  "version": "0.10.2",
+  "version": "0.11.0",
   "minAppVersion": "1.13.0",
-  "description": "Bring WorkBuddy AI into your note-taking sidebar: multi-task chat, strong references, source tracing, quick selection actions, and work templates.",
-  "author": "bigbay",
+  "description": "WorkBuddy AI 增强版：侧边栏加入专家(agent)与技能(skill)选择器，专家走 ACP 原生切换、技能与桌面端共用本地目录。",
+  "author": "bigbay (modified by Gbuddy)",
   "authorUrl": "https://github.com/bigbay957-sudo",
   "isDesktopOnly": true
 }

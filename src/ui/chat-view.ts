@@ -46,12 +46,15 @@ import {
 } from "../core/source-links";
 import type { WorkBuddyClient } from "../core/workbuddy-client";
 import { filterWorkTemplates, type WorkTemplate } from "../core/work-templates";
-import { DEFAULT_SETTINGS, type AttachedContext, type ConfigOptionState, type PromptImage, type QuickAction, type RuntimeEvent, type RuntimeStatus, type WorkMode } from "../types";
+import { DEFAULT_SETTINGS, type AttachedContext, type ConfigOptionState, type PromptImage, type QuickAction, type RuntimeEvent, type RuntimeStatus, type UsageInfo, type WorkMode } from "../types";
 import { ContextSuggestModal, type ContextSuggestItem } from "./context-suggest-modal";
 import { RelatedNotesModal } from "./context-management-modals";
 import { PermissionModal } from "./permission-modal";
 import { applyThoughtFontSize } from "./display-settings";
 import { MODEL_SELECT_WIDTH_VAR, computeModelSelectWidth, measureTextWidth } from "./model-select-width";
+import { SelectorModal, type SelectorItem } from "./selector-modal";
+import { scanLocalSkills, buildSkillInstruction, type LocalSkill } from "../core/skill-scanner";
+import { scanLocalExperts, buildExpertInstruction, type LocalExpert } from "../core/agent-scanner";
 import {
   ChatHistoryModal,
   ConfirmTaskCloseModal,
@@ -92,10 +95,16 @@ interface WorkBuddyTask {
   currentAssistantText: string;
   currentTurnSources: StoredSourceReference[];
   currentTurnTools: Map<string, StoredToolActivity>;
+  /** 本轮资源消耗，turn-stop 时固化到助手消息 */
+  currentTurnUsage: UsageInfo;
   pendingImages: PromptImage[];
   configOptions: ConfigOptionState[];
   /** 用户在本任务中手动选过的模型 value；未选过则默认 Auto */
   modelChoice: string | null;
+  /** 用户显式选中的技能（可多选）；选中后注入到每一轮提示词，直到再次切换或清除 */
+  activeSkills: LocalSkill[];
+  /** 用户显式选中的专家（单选）；以 systemPrompt 注入方式生效，不走 CLI 主 Agent 切换 */
+  activeExpert: LocalExpert | null;
   needsHistoryContext: boolean;
   unsubscribeRuntime: () => void;
 }
@@ -125,6 +134,8 @@ export class WorkBuddyChatView extends ItemView {
   private modelSelectEl!: HTMLSelectElement;
   private quickActionsButton!: HTMLButtonElement;
   private quickActionsPopover!: HTMLElement;
+  private plusButton!: HTMLButtonElement;
+  private plusPopover!: HTMLElement;
   private documentClickHandler: ((event: MouseEvent) => void) | null = null;
   private lastMarkdownView: MarkdownView | null = null;
   private closedChats: StoredWorkBuddyTask[] = [];
@@ -193,10 +204,14 @@ export class WorkBuddyChatView extends ItemView {
     this.documentClickHandler = (event: MouseEvent) => {
       const target = event.target as Node | null;
       if (!target) return;
-      if (this.quickActionsPopover?.hidden) return;
-      if (this.quickActionsPopover?.contains(target)) return;
-      if (this.quickActionsButton?.contains(target)) return;
-      this.quickActionsPopover.hidden = true;
+      if (this.quickActionsPopover && !this.quickActionsPopover.hidden &&
+          !this.quickActionsPopover.contains(target) && !this.quickActionsButton?.contains(target)) {
+        this.quickActionsPopover.hidden = true;
+      }
+      if (this.plusPopover && !this.plusPopover.hidden &&
+          !this.plusPopover.contains(target) && !this.plusButton?.contains(target)) {
+        this.plusPopover.hidden = true;
+      }
     };
     document.addEventListener("mousedown", this.documentClickHandler, true);
   }
@@ -254,9 +269,12 @@ export class WorkBuddyChatView extends ItemView {
       currentAssistantText: "",
       currentTurnSources: [],
       currentTurnTools: new Map(),
+      currentTurnUsage: {},
       pendingImages: [],
       configOptions: [],
       modelChoice: null,
+      activeSkills: [],
+      activeExpert: null,
       needsHistoryContext: Boolean(storedTask?.messages.length),
       unsubscribeRuntime: () => undefined
     };
@@ -476,6 +494,15 @@ export class WorkBuddyChatView extends ItemView {
     this.relatedButton = toolbar.createEl("button", { text: "关联资料", cls: "workbuddy-secondary-button" });
     this.relatedButton.addEventListener("click", () => this.openRelatedNotes());
 
+    // 「+」按钮：二级菜单只保留「专家」「技能」两项，无图标、纯文字
+    this.plusButton = toolbar.createEl("button", { text: "+", cls: "workbuddy-secondary-button workbuddy-plus-toggle" });
+    this.plusButton.setAttribute("aria-label", "添加专家或技能");
+    this.plusButton.title = "添加专家或技能";
+    this.plusButton.addEventListener("click", (event) => {
+      event.stopPropagation();
+      this.togglePlusMenu();
+    });
+
     const actions = toolbar.createDiv({ cls: "workbuddy-send-actions" });
     this.quickActionsButton = actions.createEl("button", {
       text: "快捷",
@@ -494,6 +521,9 @@ export class WorkBuddyChatView extends ItemView {
 
     this.quickActionsPopover = composer.createDiv({ cls: "workbuddy-quick-actions-popover" });
     this.quickActionsPopover.hidden = true;
+
+    this.plusPopover = composer.createDiv({ cls: "workbuddy-plus-popover" });
+    this.plusPopover.hidden = true;
   }
 
   private openContextPicker(): void {
@@ -702,6 +732,17 @@ export class WorkBuddyChatView extends ItemView {
     if (systemPrompt) {
       prompt = `以下是用户的常驻指令，请在本次及后续对话中遵循：\n${systemPrompt}\n\n${prompt}`;
     }
+    // 显式选中的专家：以 systemPrompt 注入方式让模型以该专家身份/工作流执行。
+    // 走提示词通道而非 CLI setConfigOption(agent)，因为 CLI 2.184.0 未实现该 configId 的 set。
+    if (task.activeExpert) {
+      prompt = `${buildExpertInstruction(task.activeExpert)}\n\n${prompt}`;
+    }
+    // 显式选中的技能（可多选）：置于常驻指令之后、正文之前，提示模型本轮遵循这些技能工作流。
+    // 技能正文由 CLI 的 Skill 工具按需加载（渐进式披露），这里只做「显式指定」。
+    if (task.activeSkills.length > 0) {
+      const skillInstructions = task.activeSkills.map(buildSkillInstruction).join("\n\n---\n\n");
+      prompt = `${skillInstructions}\n\n${prompt}`;
+    }
     // 思考语言约束放在最前面：CLI 侧无对应参数，只能靠提示词压制模型用英文推理的默认习惯
     const thoughtInstruction = buildThoughtLanguageInstruction(this.plugin.settings.thoughtLanguage);
     if (thoughtInstruction) prompt = `${thoughtInstruction}\n\n${prompt}`;
@@ -713,6 +754,9 @@ export class WorkBuddyChatView extends ItemView {
     task.currentAssistantText = "";
     task.currentTurnTools.clear();
     task.currentAssistantBody = this.appendAssistantMessage(task);
+    // 在回复卡片顶部显示本轮显式生效的专家/技能，让「技能确实在用」对用户可见
+    const assistantCard = task.currentAssistantBody.parentElement;
+    if (assistantCard) this.renderTurnBadges(assistantCard, task);
     task.runtime.setMode(this.mode);
 
     try {
@@ -835,6 +879,7 @@ export class WorkBuddyChatView extends ItemView {
       this.renderToolActivities(wrapper, message.toolActivities ?? []);
       this.renderSources(wrapper, message.sources ?? []);
       this.renderResponseActions(task, wrapper, message.text, message.selection ?? null);
+      this.renderUsage(wrapper, message.usage);
     }
   }
 
@@ -863,6 +908,7 @@ export class WorkBuddyChatView extends ItemView {
         this.appendPlan(task, event.text);
         break;
       case "turn-stop":
+        if (event.usage) task.currentTurnUsage = { ...task.currentTurnUsage, ...event.usage };
         await this.finalizeAssistant(task, event.reason);
         break;
       case "config-options":
@@ -873,6 +919,8 @@ export class WorkBuddyChatView extends ItemView {
         this.appendError(task, event.message, event.kind);
         break;
       case "usage":
+        // usage_update 逐条到达时实时合并；最终显示以 turn-stop 固化值为准
+        if (event.usage) task.currentTurnUsage = { ...task.currentTurnUsage, ...event.usage };
         break;
     }
   }
@@ -1030,17 +1078,20 @@ export class WorkBuddyChatView extends ItemView {
       createdAt: Date.now(),
       selection: serializeSelection(task.currentTurnSelection),
       sources,
-      toolActivities: [...task.currentTurnTools.values()].map((activity) => ({ ...activity }))
+      toolActivities: [...task.currentTurnTools.values()].map((activity) => ({ ...activity })),
+      usage: { ...task.currentTurnUsage }
     } : null;
     this.renderToolActivities(message, storedMessage?.toolActivities ?? []);
     this.renderSources(message, sources);
     this.renderResponseActions(task, message, text, task.currentTurnSelection);
+    this.renderUsage(message, task.currentTurnUsage);
     if (storedMessage) task.messages.push(storedMessage);
     task.currentAssistantBody = null;
     task.currentAssistantText = "";
     task.currentTurnSelection = null;
     task.currentTurnSources = [];
     task.currentTurnTools.clear();
+    task.currentTurnUsage = {};
     this.scrollToBottom(task);
     this.schedulePersist();
   }
@@ -1061,6 +1112,57 @@ export class WorkBuddyChatView extends ItemView {
       );
     }
     this.createAction(actions, "file-plus", "保存为笔记", () => void this.saveAsNote(text));
+  }
+
+  /**
+   * 在回复卡片顶部显示本轮显式生效的专家/技能标签。
+   * 技能正文由 CLI Skill 工具在会话内加载，默认无 UI 反馈；此标签让「技能/专家在用」可见。
+   */
+  private renderTurnBadges(message: HTMLElement, task: WorkBuddyTask): void {
+    const badges: string[] = [];
+    if (task.activeExpert) badges.push(`专家 · ${task.activeExpert.name}`);
+    if (task.activeSkills.length > 0) {
+      badges.push(`技能 · ${task.activeSkills.map((s) => s.name).join(" / ")}`);
+    }
+    if (badges.length === 0) return;
+    const bar = document.createElement("div");
+    bar.className = "workbuddy-turn-badges";
+    for (const text of badges) {
+      const span = document.createElement("span");
+      span.className = "workbuddy-turn-badge";
+      span.textContent = text;
+      bar.appendChild(span);
+    }
+    // 插到消息正文之前（label 之后），让标签出现在回复顶部
+    const body = task.currentAssistantBody;
+    if (body && body.parentElement === message) message.insertBefore(bar, body);
+    else message.appendChild(bar);
+  }
+
+  /**
+   * 在助手回复底部渲染本轮资源消耗（积分/token）。
+   * 数据来自 CLI 经 ACP 下发的 usage_update；无数据时完全不渲染，避免显示假数字。
+   */
+  private renderUsage(message: HTMLElement, usage: UsageInfo | undefined): void {
+    if (!usage) return;
+    const parts: string[] = [];
+    if (typeof usage.credit === "number" && usage.credit > 0) {
+      parts.push(`共消耗 ◇ ${usage.credit.toFixed(2)}`);
+    }
+    if (typeof usage.totalTokens === "number" && usage.totalTokens > 0) {
+      parts.push(`Tokens ${usage.totalTokens.toLocaleString()}`);
+    } else {
+      if (typeof usage.inputTokens === "number" && usage.inputTokens > 0) {
+        parts.push(`输入 ${usage.inputTokens.toLocaleString()}`);
+      }
+      if (typeof usage.outputTokens === "number" && usage.outputTokens > 0) {
+        parts.push(`输出 ${usage.outputTokens.toLocaleString()}`);
+      }
+    }
+    if (parts.length === 0) return;
+    const bar = message.createDiv({ cls: "workbuddy-usage-bar" });
+    bar.createSpan({ text: parts.join("  ·  "), cls: "workbuddy-usage-text" });
+    bar.setAttribute("title", "数据来自 WorkBuddy CLI 经 ACP 下发的 usage 统计（会话累计值）");
   }
 
   private renderToolActivities(message: HTMLElement, activities: StoredToolActivity[]): void {
@@ -1549,6 +1651,117 @@ export class WorkBuddyChatView extends ItemView {
     };
     actions.createEl("button", { text: "清空" }).addEventListener("click", () => void clearSystemPrompt());
     modal.open();
+  }
+
+  /** 「+」二级菜单：只含「专家」「技能」两项，纯文字无图标 */
+  private togglePlusMenu(): void {
+    if (!this.plusPopover) return;
+    const willShow = this.plusPopover.hidden;
+    this.plusPopover.hidden = !willShow;
+    if (!willShow) return;
+    this.plusPopover.empty();
+    // 定位到「+」按钮正上方：水平对齐按钮左缘、垂直贴按钮上缘，均限制在 composer 可视范围内
+    const composerEl = this.plusPopover.closest(".workbuddy-composer");
+    if (composerEl) {
+      const composerRect = composerEl.getBoundingClientRect();
+      const btnRect = this.plusButton.getBoundingClientRect();
+      const popW = this.plusPopover.offsetWidth;
+      const maxLeft = Math.max(4, composerRect.width - popW - 4);
+      const left = Math.max(4, Math.min(btnRect.left - composerRect.left, maxLeft));
+      this.plusPopover.style.left = `${left}px`;
+      // 底边落在按钮上缘之上 6px（bottom 是相对 composer 下缘计算）
+      const bottom = Math.max(4, composerRect.bottom - btnRect.top + 6);
+      this.plusPopover.style.bottom = `${bottom}px`;
+    }
+    const expertItem = this.plusPopover.createEl("button", {
+      cls: "workbuddy-plus-item",
+      text: "专家"
+    });
+    expertItem.addEventListener("click", (event) => {
+      event.stopPropagation();
+      this.plusPopover.hidden = true;
+      this.openExpertPicker();
+    });
+    const skillItem = this.plusPopover.createEl("button", {
+      cls: "workbuddy-plus-item",
+      text: "技能"
+    });
+    skillItem.addEventListener("click", (event) => {
+      event.stopPropagation();
+      this.plusPopover.hidden = true;
+      this.openSkillPicker();
+    });
+  }
+
+  /**
+   * 专家选择器（方案 A）：扫描 ~/.codebuddy/agents/*.md，选中后把该专家的
+   * systemPrompt 正文注入提示词。不走 CLI 的 setConfigOption(agent)——CLI 2.184.0
+   * 未实现该 configId 的 set 处理，调用会抛 Unknown config option → Internal error。
+   * 专家单选；再次选中已选项 = 取消。
+   */
+  private openExpertPicker(): void {
+    const experts = scanLocalExperts();
+    if (experts.length === 0) {
+      new Notice("未找到专家。请确认 ~/.codebuddy/agents/*.md 存在（WorkBuddy 自定义专家）。", 6_000);
+      return;
+    }
+    const task = this.getActiveTask();
+    const items: SelectorItem[] = experts.map((e) => ({
+      id: e.id,
+      name: e.name,
+      description: e.description,
+      badge: task?.activeExpert?.id === e.id ? "已选" : undefined
+    }));
+    new SelectorModal(this.app, "选择专家（Expert）", items, (picked) => {
+      const chosen = experts.find((e) => e.id === picked.id);
+      if (!chosen) return;
+      const target = this.getActiveTask() ?? task;
+      if (!target) return;
+      if (target.activeExpert?.id === chosen.id) {
+        target.activeExpert = null;
+        new Notice(`已取消专家：${chosen.name}`);
+      } else {
+        target.activeExpert = chosen;
+        new Notice(`已选用专家：${chosen.name}（后续每轮以其人格与工作流执行）`);
+      }
+      this.schedulePersist();
+    }, task?.activeExpert?.id).open();
+  }
+
+  /** 技能选择器（多选）：扫描本地技能目录，勾选后注入本轮及后续提示词 */
+  private openSkillPicker(): void {
+    const skills = scanLocalSkills();
+    if (skills.length === 0) {
+      new Notice("未找到本地技能。请确认 WorkBuddy 桌面端技能目录 ~/.workbuddy/skills 存在。", 6_000);
+      return;
+    }
+    const task = this.getActiveTask();
+    const selectedIds = new Set((task?.activeSkills ?? []).map((s) => s.id));
+    const items: SelectorItem[] = skills.map((s) => ({
+      id: s.id,
+      name: s.name,
+      description: s.description,
+      badge: selectedIds.has(s.id) ? "已选" : undefined
+    }));
+    new SelectorModal(this.app, "选择技能（Skill·可多选）", items, {
+      multiSelect: true,
+      selectedIds: [...selectedIds],
+      onConfirm: (picked) => {
+        const target = this.getActiveTask() ?? task;
+        if (!target) return;
+        target.activeSkills = picked
+          .map((p) => skills.find((s) => s.id === p.id))
+          .filter((s): s is LocalSkill => Boolean(s));
+        const names = target.activeSkills.map((s) => s.name);
+        new Notice(
+          names.length
+            ? `已选技能（${names.length}）：${names.join("、")}`
+            : "已清空技能选择",
+          5_000
+        );
+        this.schedulePersist();
+      }
+    }).open();
   }
 
   private toggleQuickActions(): void {

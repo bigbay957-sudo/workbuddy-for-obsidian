@@ -1,6 +1,7 @@
 import type { EditorPosition } from "obsidian";
 import type { StoredContextReference } from "./context-reference";
 import type { StoredSourceReference } from "./source-links";
+import type { UsageInfo } from "../types";
 
 export type StoredChatRole = "user" | "assistant";
 
@@ -19,6 +20,8 @@ export interface StoredChatMessage {
   selection?: StoredSelection;
   sources?: StoredSourceReference[];
   toolActivities?: StoredToolActivity[];
+  /** 本轮资源消耗（积分/token），用于历史消息重渲染时显示 */
+  usage?: UsageInfo;
 }
 
 export interface StoredToolActivity {

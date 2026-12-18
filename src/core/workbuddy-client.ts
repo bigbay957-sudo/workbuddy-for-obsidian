@@ -1,6 +1,6 @@
-import { accessSync, constants, existsSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { accessSync, constants, existsSync, readdirSync } from "node:fs";
+import { homedir, platform } from "node:os";
+import { join, dirname, resolve, delimiter } from "node:path";
 import { Readable, Writable } from "node:stream";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import * as acp from "@agentclientprotocol/sdk";
@@ -21,6 +21,7 @@ import type {
   PermissionPrompt,
   PromptImage,
   RuntimeEvent,
+  UsageInfo,
   WorkBuddySettings,
   WorkMode
 } from "../types";
@@ -39,6 +40,8 @@ export class WorkBuddyClient {
   private prompting = false;
   /** 本轮是否产生过任何流式输出（文本/思考/工具/计划）——用于区分「静默拒绝」与正常拒绝 */
   private turnHadOutput = false;
+  /** 本轮累计的资源消耗（usage_update 通知 + prompt 响应 usage） */
+  private turnUsage: UsageInfo = {};
 
   constructor(
     private readonly getSettings: SettingsProvider,
@@ -70,10 +73,13 @@ export class WorkBuddyClient {
       throw new Error("未找到 codebuddy。请在插件设置中填写 CLI 路径，或先执行 npm install -g @tencent-ai/codebuddy-code。 ");
     }
 
-    const args = ["--acp", "--permission-mode", settings.permissionMode];
-    if (settings.model.trim()) args.push("--model", settings.model.trim());
+    const cliArgs = ["--acp", "--permission-mode", settings.permissionMode];
+    if (settings.model.trim()) cliArgs.push("--model", settings.model.trim());
 
-    this.child = spawn(executable, args, {
+    // Windows 上直接 spawn npm 生成的 .cmd 会触发 EINVAL；改用 Node 执行 CLI 的 JS 入口。
+    // 该解析不硬编码任何本机路径，换电脑后依然可用。
+    const { command, prefixArgs } = resolveSpawnCommand(executable);
+    this.child = spawn(command, [...prefixArgs, ...cliArgs], {
       cwd: this.cwd,
       env: withLocalBinOnPath(process.env),
       stdio: ["pipe", "pipe", "pipe"],
@@ -106,8 +112,14 @@ export class WorkBuddyClient {
       .onNotification(acp.methods.client.session.update, (ctx) => {
         const event = normalizeSessionUpdate(ctx.params);
         if (!event) return;
+        // 累积本轮消耗：usage_update 通知会在 turn 内多次到达，逐字段合并（后值覆盖前值）
+        if (event.type === "usage" && event.usage && this.prompting) {
+          this.turnUsage = { ...this.turnUsage, ...event.usage };
+        }
         // 过滤 CLI 启动期间的 banner 文本：仅在 prompt 轮次内接受 agent 文本输出
         if (event.type === "agent-text" && !this.prompting) return;
+        // usage 通知不直接抛给 UI（在 turn-stop 时统一带出），避免刷屏
+        if (event.type === "usage") return;
         if (this.prompting) this.turnHadOutput = true;
         this.emit(event);
       });
@@ -121,9 +133,12 @@ export class WorkBuddyClient {
         clientCapabilities: {
           fs: { readTextFile: false, writeTextFile: false },
           terminal: false,
-          plan: {}
-        },
-        clientInfo: { name: "WorkBuddy for Obsidian", version: this.pluginVersion }
+          plan: {},
+          // 告诉 CLI 本客户端支持「主 agent 选择」：CLI 会在 configOptions 里
+          // 返回 { id:"agent", category:"agent", type:"select" }，供专家列表消费。
+          _meta: { "codebuddy.ai": { mainAgentSupport: true } }
+        } as acp.ClientCapabilities,
+        clientInfo: { name: "WorkBuddy for Obsidian+", version: this.pluginVersion }
       });
       await this.createSession();
       this.emit({ type: "status", status: "ready", detail: "WorkBuddy 已连接" });
@@ -157,6 +172,7 @@ export class WorkBuddyClient {
     if (!this.sessionId) await this.newSession();
     this.prompting = true;
     this.turnHadOutput = false;
+    this.turnUsage = {};
     this.emit({ type: "status", status: "working", detail: "WorkBuddy 正在工作" });
     try {
       const blocks: ContentBlock[] = [];
@@ -169,7 +185,16 @@ export class WorkBuddyClient {
         sessionId: this.sessionId!,
         prompt: promptBlocks
       });
-      this.emit({ type: "turn-stop", reason: result.stopReason });
+      // 合并 prompt 响应里的 usage（若 ACP 提供了），与通知里的 usage_update 互补
+      const respUsage = (result as { usage?: Record<string, unknown> }).usage;
+      if (respUsage) {
+        const parsed: UsageInfo = {};
+        if (typeof respUsage.totalTokens === "number") parsed.totalTokens = respUsage.totalTokens;
+        if (typeof respUsage.inputTokens === "number") parsed.inputTokens = respUsage.inputTokens;
+        if (typeof respUsage.outputTokens === "number") parsed.outputTokens = respUsage.outputTokens;
+        this.turnUsage = { ...this.turnUsage, ...parsed };
+      }
+      this.emit({ type: "turn-stop", reason: result.stopReason, usage: this.turnUsage });
       // stopReason="refusal" 是正常 resolve 的：CLI 拒绝执行时不抛异常。
       // 早期版本在这里一律提示「本轮完成」，于是登录失效时用户只看到「发出去没反应」。
       if (result.stopReason === "refusal") {
@@ -306,7 +331,102 @@ export function resolveWorkBuddyExecutable(configuredPath: string): string | nul
 
 function withLocalBinOnPath(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const paths = [join(homedir(), ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin"];
-  return { ...env, PATH: `${paths.join(":")}:${env.PATH ?? ""}` };
+  const next: NodeJS.ProcessEnv = { ...env, PATH: `${paths.join(delimiter)}:${env.PATH ?? ""}` };
+  // CLI 原生技能扫描根是 codebuddyHome/skills（~/.codebuddy/skills），而 WorkBuddy 桌面端的
+  // 技能实际装在 ~/.workbuddy/skills。通过 CLI 官方扩展变量把后者注入扫描根，
+  // 使 Skill 工具能按名解析到这些技能（否则模型只能 fallback 直接 Read SKILL.md）。
+  // 追加而非覆盖，保留用户可能已有的自定义值。
+  const workbuddySkills = join(homedir(), ".workbuddy", "skills");
+  const existing = next.CODEBUDDY_SESSION_SKILL_DIRS?.trim();
+  next.CODEBUDDY_SESSION_SKILL_DIRS = existing
+    ? `${existing}${delimiter}${workbuddySkills}`
+    : workbuddySkills;
+  return next;
+}
+
+/**
+ * 解析真正可 spawn 的命令。
+ * - 非 Windows：原样返回（Unix 的 codebuddy 是可执行脚本，可直接 spawn）。
+ * - Windows 且入口是 .cmd/.bat：npm 的 .cmd 入口无法被 Node 的 spawn 直接执行（EINVAL），
+ *   改为用当前 Node（process.execPath）执行 CLI 包里的 bin/codebuddy（纯 JS）。
+ * - 其它情况：原样返回。
+ *
+ * 本函数不硬编码用户名/版本号，换电脑或升级 Node 后仍可工作。
+ */
+function resolveSpawnCommand(executable: string): { command: string; prefixArgs: string[] } {
+  if (platform() !== "win32") return { command: executable, prefixArgs: [] };
+  const isCmd = /\.(cmd|bat)$/i.test(executable);
+  const jsEntry = findCliJsEntry(executable);
+  if (jsEntry) {
+    // 关键：在 Obsidian 里 process.execPath 是 Obsidian.exe(Electron)，不能执行 JS 入口，
+    // 必须用与 CLI 同版本目录下的真实 node.exe（与原插件一致）。找不到时再回退 process.execPath。
+    const nodeExe = findNodeExecutable(jsEntry);
+    return { command: nodeExe ?? process.execPath, prefixArgs: [jsEntry] };
+  }
+  // 找不到 JS 入口但配置的是 .cmd：仍交给 Node 执行该文件（多数 npm 入口本质是 shell 脚本，
+  // 直接执行会失败；此时给出原 .cmd 让上层报错更直观）。
+  if (isCmd) {
+    const nodeExe = findNodeExecutable(executable);
+    return { command: nodeExe ?? process.execPath, prefixArgs: [executable] };
+  }
+  return { command: executable, prefixArgs: [] };
+}
+
+/**
+ * 由 CLI 入口路径上溯到其所属的 node 版本目录，返回同目录下的 node.exe。
+ * 目录结构：<...>/node/versions/<ver>/node_modules/@tencent-ai/codebuddy-code/bin/codebuddy
+ * 目标：      <...>/node/versions/<ver>/node.exe
+ * 这样换电脑、升级 Node 后无需硬编码用户名/版本号。
+ */
+function findNodeExecutable(entryPath: string): string | null {
+  try {
+    let dir = dirname(entryPath.replace(/\\/g, "/"));
+    // 上溯最多 8 层，找到含有 node_modules 且其下挂着 @tencent-ai 的 node 版本根目录
+    for (let i = 0; i < 8; i++) {
+      const nodeExe = join(dir, "node.exe");
+      // 该层本身就是版本目录（同级有 node_modules 且 node.exe 存在）
+      if (existsSync(nodeExe) && existsSync(join(dir, "node_modules"))) return nodeExe;
+      // 也在 versions/<ver> 的直接子层查找（兼容入口更深的情况）
+      const parent = dirname(dir);
+      if (existsSync(join(parent, "node.exe")) && existsSync(join(parent, "node_modules"))) {
+        return join(parent, "node.exe");
+      }
+      dir = parent;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** 由 .cmd 入口路径反推 npm 全局包里的 bin/codebuddy JS 文件 */
+function findCliJsEntry(cmdPath: string): string | null {
+  try {
+    const normalized = cmdPath.replace(/\\/g, "/");
+    const marker = "/node_modules/@tencent-ai/codebuddy-code/";
+    let pkgRoot: string | null = null;
+    const idx = normalized.toLowerCase().indexOf(marker.toLowerCase());
+    if (idx >= 0) {
+      pkgRoot = resolve(normalized.slice(0, idx + marker.length).replace(/\//g, "\\"));
+    } else {
+      // 兜底：从 ~/.workbuddy/binaries/node/versions/*/node_modules/@tencent-ai/codebuddy-code
+      const home = homedir().replace(/\\/g, "/");
+      const versionsRoot = `${home}/.workbuddy/binaries/node/versions`;
+      if (!existsSync(versionsRoot)) return null;
+      for (const v of readdirSync(versionsRoot)) {
+        const candidate = join(versionsRoot, v, "node_modules", "@tencent-ai", "codebuddy-code");
+        if (existsSync(join(candidate, "bin", "codebuddy"))) {
+          pkgRoot = candidate;
+          break;
+        }
+      }
+    }
+    if (!pkgRoot) return null;
+    const js = join(pkgRoot, "bin", "codebuddy");
+    return existsSync(js) ? js : null;
+  } catch {
+    return null;
+  }
 }
 
 /**

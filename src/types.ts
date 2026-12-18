@@ -1,5 +1,24 @@
 export type WorkMode = "search" | "ask" | "work" | "plan";
 
+/**
+ * 单轮对话的资源消耗，来自 CLI 经 ACP 下发的 usage_update 通知与 prompt 响应 usage。
+ * credit 是 WorkBuddy 积分（CLI cost.amount，currency 为空串），token 字段为会话累计值。
+ */
+export interface UsageInfo {
+  /** 本轮消耗积分（CLI cost.amount） */
+  credit?: number;
+  /** 当前上下文已用 token（usage_update.used） */
+  usedTokens?: number;
+  /** 上下文窗口大小（usage_update.size） */
+  contextSize?: number;
+  /** 累计输入 token */
+  inputTokens?: number;
+  /** 累计输出 token */
+  outputTokens?: number;
+  /** 累计总 token */
+  totalTokens?: number;
+}
+
 /** 思考过程（reasoning）使用的语言：zh = 强制简体中文，model = 跟随模型默认 */
 export type ThoughtLanguage = "zh" | "model";
 
@@ -86,8 +105,8 @@ export type RuntimeEvent =
   | { type: "thought"; text: string }
   | { type: "tool"; id: string; title: string; status?: string; detail?: string }
   | { type: "plan"; text: string }
-  | { type: "usage"; text: string }
-  | { type: "turn-stop"; reason: string }
+  | { type: "usage"; text: string; usage?: UsageInfo }
+  | { type: "turn-stop"; reason: string; usage?: UsageInfo }
   | { type: "config-options"; options: ConfigOptionState[] }
   /**
    * kind 用于让 UI 区分错误类型：
